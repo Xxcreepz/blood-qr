@@ -1,5 +1,7 @@
 # qr
 
+[![BloodPkg](https://bloodpkg.org/badge/xxcreepz/blood-qr.svg)](https://bloodpkg.org/pkg/xxcreepz/blood-qr/)
+
 Reads QR codes from pictures, for [Blood](https://github.com/anomalyco/blood). Pure Blood: no C, no FFI and no `needs`.
 
 ```blood
