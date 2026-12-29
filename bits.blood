@@ -1,0 +1,323 @@
+namespace qr
+
+// ISO/IEC 18004, levels in the order the format field uses: M, L, H, Q.
+const PER_BLOCK: [[u8; 40]; 4] = [
+    [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28]
+    [7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+    [17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+    [13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+]
+const BLOCKS: [[u8; 40]; 4] = [
+    [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49]
+    [1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25]
+    [1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81]
+    [1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68]
+]
+
+/// Bits for data and error correction in a symbol of version `v`.
+priv fn raw_bits(v: u64) -> u64 {
+    let r = (16 * v + 128) * v + 64
+    if v < 2 { return r }
+    let n = v / 7 + 2
+    r - ((25 * n - 10) * n - 55) - (if v >= 7 { 36 } else { 0 })
+}
+
+/// Rows and columns where alignment patterns are centred.
+priv fn alignments(v: u64) -> Vec<u64> {
+    if v < 2 { return [] }
+    let n = v / 7 + 2
+    let step = if v == 32 { 26 } else { (v * 4 + n * 2 + 1) / (n * 2 - 2) * 2 }
+    let out: Vec<u64> = [6]
+    for i in 0..n - 1 { out.push(4 * v + 10 - step * (n - 2 - i)) }
+    out
+}
+
+/// GF(256) with the polynomial 0x11D.
+struct Field { exp: Vec<u8>, log: Vec<u8> }
+
+priv fn Field.new() -> Field {
+    let f = Field { exp: Vec.filled<u8>(512, 0), log: Vec.filled<u8>(256, 0) }
+    let x: u64 = 1
+    for i in 0..255u64 {
+        f.exp[i] = x.to_u8()
+        f.exp[i + 255] = x.to_u8()
+        f.log[x] = i.to_u8()
+        x = x << 1
+        if x > 255 { x = x ^ 0x11D }
+    }
+    f
+}
+
+priv fn Field.mul(f: Field, a: u8, b: u8) -> u8 { if a == 0 || b == 0 { 0 } else { f.exp[f.log[a.to_u64()].to_u64() + f.log[b.to_u64()].to_u64()] } }
+/// `a / b`; `b` is never zero.
+priv fn Field.div(f: Field, a: u8, b: u8) -> u8 { if a == 0 { 0 } else { f.exp[f.log[a.to_u64()].to_u64() + 255 - f.log[b.to_u64()].to_u64()] } }
+/// `p(alpha^k)`, lowest power first.
+priv fn Field.at(f: Field, p: Vec<u8>, k: u64) -> u8 {
+    let r: u8 = 0
+    for i in 0..p.len() { r = f.mul(r, f.exp[k % 255]) ^ p[p.len() - 1 - i] }
+    r
+}
+
+/// Reed-Solomon: repairs `d` in place, whose last `ec` bytes are the check. False when there is too much damage.
+priv fn repair(f: Field, mut d: Vec<u8>, ec: u64) -> bool {
+    let n = d.len()
+    let syn: Vec<u8> = []
+    let clean = true
+    for k in 0..ec {
+        let s: u8 = 0
+        for x in d { s = f.mul(s, f.exp[k]) ^ x }
+        if s != 0 { clean = false }
+        syn.push(s)
+    }
+    if clean { return true }
+    // Berlekamp-Massey
+    let c: Vec<u8> = [1]
+    let b: Vec<u8> = [1]
+    let l: u64 = 0
+    let m: u64 = 1
+    let bb: u8 = 1
+    for k in 0..ec {
+        let e = syn[k]
+        for i in 1..l + 1 { if i < c.len() { e = e ^ f.mul(c[i], syn[k - i]) } }
+        if e == 0 {
+            m += 1
+            continue
+        }
+        let old = c.clone()
+        let q = f.div(e, bb)
+        while c.len() < b.len() + m { c.push(0) }
+        for i in 0..b.len() { c[i + m] = c[i + m] ^ f.mul(q, b[i]) }
+        if 2 * l <= k {
+            l = k + 1 - l
+            b = old
+            bb = e
+            m = 1
+        } else { m += 1 }
+    }
+    if l * 2 > ec { return false }
+    // error values: omega = syndromes * locator mod x^ec
+    let om: Vec<u8> = []
+    for i in 0..ec {
+        let x: u8 = 0
+        for j in 0..i + 1 { if j < c.len() { x = x ^ f.mul(c[j], syn[i - j]) } }
+        om.push(x)
+    }
+    let odd: Vec<u8> = []
+    for i in 1..c.len() { odd.push(if i % 2 == 1 { c[i] } else { 0 }) }
+    let found: u64 = 0
+    for i in 0..n {
+        // byte i stands for x^(n-1-i)
+        let p = n - 1 - i
+        let inv = (255 - p % 255) % 255
+        if f.at(c, inv) != 0 { continue }
+        let y = f.at(odd, inv)
+        if y == 0 { return false }
+        d[i] = d[i] ^ f.mul(f.exp[p % 255], f.div(f.at(om, inv), y))
+        found += 1
+    }
+    if found != l { return false }
+    for k in 0..ec {
+        let s: u8 = 0
+        for x in d { s = f.mul(s, f.exp[k]) ^ x }
+        if s != 0 { return false }
+    }
+    true
+}
+
+/// Level and mask from the 15 format bits, forgiving up to three wrong ones.
+priv fn format(bits: u64) -> Option<(u64, u64)> {
+    let best: u64 = 99
+    let out: u64 = 0
+    for d in 0..32u64 {
+        let r = d
+        for _ in 0..10u64 { r = r << 1 ^ (if r >> 9 & 1 == 1 { 0x537 } else { 0 }) }
+        let x = (d << 10 | r) ^ 0x5412 ^ bits
+        let n: u64 = 0
+        for i in 0..15u64 { n += x >> i & 1 }
+        if n < best {
+            best = n
+            out = d
+        }
+    }
+    if best > 3 { .None } else { .Some((out >> 3, out & 7)) }
+}
+
+/// The text in a square of modules (`true` is dark), `size` per side, row by row. Nothing if it is not a readable QR code.
+pub fn decode(m: Vec<bool>, size: u64) -> Option<str> {
+    if size < 21 || size > 177 || size % 4 != 1 || m.len() != size * size { return .None }
+    let v = (size - 17) / 4
+    let one: u64 = 0
+    let two: u64 = 0
+    for i in 0..15u64 {
+        let (x, y) = if i < 6 { (8u64, i) } else if i < 8 { (8u64, i + 1) } else if i == 8 { (7u64, 8u64) } else { (14 - i, 8u64) }
+        if m[y * size + x] { one = one | 1 << i }
+        let (p, q) = if i < 8 { (size - 1 - i, 8u64) } else { (8u64, size - 15 + i) }
+        if m[q * size + p] { two = two | 1 << i }
+    }
+    let done: Option<(u64, u64)> = .None
+    for w in [format(one), format(two)] {
+        let .Some(f) = w else { continue }
+        if done is .Some(g) && g == f { continue }
+        done = .Some(f)
+        if body(m, size, v, f.0, f.1) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn body(m: Vec<bool>, size: u64, v: u64, level: u64, mask: u64) -> Option<str> {
+    // modules that are not data
+    let fixed: Vec<bool> = Vec.filled<bool>(size * size, false)
+    for y in 0..size {
+        for x in 0..size {
+            let corner = (x < 9 && y < 9) || (x >= size - 8 && y < 9) || (x < 9 && y >= size - 8)
+            let ver = v >= 7 && ((x >= size - 11 && y < 6) || (y >= size - 11 && x < 6))
+            if corner || ver || x == 6 || y == 6 { fixed[y * size + x] = true }
+        }
+    }
+    let al = alignments(v)
+    let last = al.len()
+    for i in 0..last {
+        for j in 0..last {
+            if (i == 0 && j == 0) || (i == 0 && j == last - 1) || (i == last - 1 && j == 0) { continue }
+            for dy in 0..5u64 { for dx in 0..5u64 { fixed[(al[i] + dy - 2) * size + al[j] + dx - 2] = true } }
+        }
+    }
+    let raw: Vec<u8> = []
+    let acc: u64 = 0
+    let n: u64 = 0
+    let right = size - 1
+    loop {
+        if right == 6 { right = 5 }
+        let up = (right + 1) & 2 == 0
+        for k in 0..size {
+            let y = if up { size - 1 - k } else { k }
+            for j in 0..2u64 {
+                let x = right - j
+                if fixed[y * size + x] { continue }
+                let flip = match mask {
+                    0 => (x + y) % 2 == 0, 1 => y % 2 == 0, 2 => x % 3 == 0, 3 => (x + y) % 3 == 0, 4 => (x / 3 + y / 2) % 2 == 0
+                    5 => x * y % 2 + x * y % 3 == 0, 6 => (x * y % 2 + x * y % 3) % 2 == 0, _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+                }
+                acc = acc << 1 | (if m[y * size + x] != flip { 1u64 } else { 0 })
+                n += 1
+                if n % 8 == 0 {
+                    raw.push((acc & 255).to_u8())
+                    acc = 0
+                }
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+    }
+    let total = raw_bits(v) / 8
+    if raw.len() < total { return .None }
+    let ec = PER_BLOCK[level][v - 1].to_u64()
+    let nb = BLOCKS[level][v - 1].to_u64()
+    let short = nb - total % nb
+    let len = total / nb
+    let bs: Vec<Vec<u8>> = []
+    for _ in 0..nb { bs.push([]) }
+    let k: u64 = 0
+    for i in 0..len + 1 {
+        for j in 0..nb {
+            if i == len - ec && j < short { continue }
+            bs[j].push(raw[k])
+            k += 1
+        }
+    }
+    let f = Field.new()
+    let data: Vec<u8> = []
+    for b in mut bs {
+        if !repair(f, mut b, ec) { return .None }
+        for i in 0..b.len() - ec { data.push(b[i]) }
+    }
+    text(data, v)
+}
+
+struct Bits { d: Vec<u8>, at: u64 }
+
+priv fn Bits.left(b: Bits) -> u64 { b.d.len() * 8 - b.at }
+priv fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    let r: u64 = 0
+    for _ in 0..n {
+        r = r << 1
+        if b.at < b.d.len() * 8 { r = r | (b.d[b.at / 8].to_u64() >> (7 - b.at % 8) & 1) }
+        b.at += 1
+    }
+    r
+}
+
+const ALNUM: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+/// The segments of the message, put together. Kanji come out as U+FFFD: they need a table this package does not carry.
+priv fn text(d: Vec<u8>, v: u64) -> Option<str> {
+    let b = Bits { d: d.clone(), at: 0 }
+    let out = ""
+    let latin = false
+    let abc = std.bytes.of_str(ALNUM)
+    while b.left() >= 4 {
+        let mode = b.take(4)
+        match mode {
+            0 => break
+            1 => {
+                let n = b.take(if v < 10 { 10 } else if v < 27 { 12 } else { 14 })
+                while n > 0 {
+                    let k = std.num.min<u64>(n, 3)
+                    if b.left() < k * 3 + 1 { return .None }
+                    let x = b.take(k * 3 + 1)
+                    if k == 3 { out.push("${x / 100}") }
+                    if k >= 2 { out.push("${x / 10 % 10}") }
+                    out.push("${x % 10}")
+                    n -= k
+                }
+            }
+            2 => {
+                let n = b.take(if v < 10 { 9 } else if v < 27 { 11 } else { 13 })
+                while n > 0 {
+                    let k = std.num.min<u64>(n, 2)
+                    if b.left() < 5 * k + 1 { return .None }
+                    let x = b.take(5 * k + 1)
+                    if x >= (if k == 2 { 2025u64 } else { 45 }) { return .None }
+                    if k == 2 { out.push(ALNUM[x / 45..x / 45 + 1]) }
+                    out.push(ALNUM[x % 45..x % 45 + 1])
+                    n -= k
+                }
+            }
+            4 => {
+                let n = b.take(if v < 10 { 8 } else { 16 })
+                if b.left() < n * 8 { return .None }
+                let s: Vec<u8> = []
+                for _ in 0..n { s.push(b.take(8).to_u8()) }
+                let t = std.text.from_utf8_lossy(s.view_of())
+                if latin || t.contains("\u{FFFD}") {
+                    // not UTF-8: ISO 8859-1, the standard's own default
+                    let u: Vec<u8> = []
+                    for c in s { if c < 128 { u.push(c) } else {
+                        u.push(0xC0 | c >> 6)
+                        u.push(0x80 | (c & 63))
+                    } }
+                    t = std.text.from_utf8_lossy(u.view_of())
+                }
+                out.push(t)
+            }
+            7 => {
+                let x = b.take(8)
+                if x >= 128 { x = if x < 192 { (x & 63) << 8 | b.take(8) } else { (x & 31) << 16 | b.take(16) } }
+                latin = x == 1 || x == 3
+            }
+            8 => {
+                let n = b.take(if v < 10 { 8 } else if v < 27 { 10 } else { 12 })
+                if b.left() < n * 13 { return .None }
+                for _ in 0..n {
+                    let _ = b.take(13)
+                    out.push("\u{FFFD}")
+                }
+            }
+            3 => { let _ = b.take(16) }
+            5 => {}
+            9 => { let _ = b.take(8) }
+            _ => return .None
+        }
+    }
+    .Some(out)
+}

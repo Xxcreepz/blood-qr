@@ -1,0 +1,60 @@
+namespace qr
+
+// a version 2 code made with another program: "Señal ñandú ✓"
+const SAMPLE: str = "#######....#..##..########.....#......#....#.....##.###.#.#..##.###.#.###.##.###.#.##.#....#.#.###.##.###.#.###.##.#..#.###.##.....#.##.#.##...#.....########.#.#.#.#.#.#######........##..##...........#.#####...#.#.##..#####...#.....#...##...#..#.#..#....###..##.......##..##....##..#.#....##.##..########..#...#....#.####.#####..#..#.##.###.....##...#.#...#.#.#..###.#.##..###..#.....##.##.........#.#..######.#.#.#.#######.#........###.....#...##.#########....##...#.#.#..###.....#.#.##..###...#....#.###.#.#..#....#######.##.###.#.#...###.###...####.###.#.##...###...###..##.....#.....##.#.##..#..########.#.#.#.#.#.#..####"
+const SIDE: u64 = 25
+
+/// The sample drawn `k` pixels per module inside a `side` square, with its corner at (x, y).
+priv fn draw(mut g: Vec<u8>, side: u64, x: u64, y: u64, k: u64, dark: u8, light: u8) {
+    let s = std.bytes.of_str(SAMPLE)
+    for j in 0..(SIDE + 4) * k { for i in 0..(SIDE + 4) * k { g[(y + j) * side + x + i] = light } }
+    for j in 0..SIDE * k { for i in 0..SIDE * k { if s[j / k * SIDE + i / k] == '#' { g[(y + 2 * k + j) * side + x + 2 * k + i] = dark } } }
+}
+
+test "reads the modules, and repairs damage" {
+    let m: Vec<bool> = []
+    for c in std.bytes.of_str(SAMPLE) { m.push(c == '#') }
+    assert decode(m, SIDE) == .Some("Señal ñandú ✓")
+    // six modules in the middle of the data
+    for i in 0..6u64 { m[12 * SIDE + 10 + i] = !m[12 * SIDE + 10 + i] }
+    assert decode(m, SIDE) == .Some("Señal ñandú ✓")
+    for i in 0..SIDE * SIDE { m[i] = i % 3 == 0 }
+    assert decode(m, SIDE) is .None
+    assert decode([], 0) is .None
+}
+
+test "finds codes in a picture, in light and dark themes" {
+    let g: Vec<u8> = Vec.filled<u8>(300 * 300, 200)
+    draw(mut g, 300, 20, 30, 4, 10, 250)
+    assert read(g.view_of(), 300, 300) == ["Señal ñandú ✓"]
+    let n: Vec<u8> = Vec.filled<u8>(300 * 300, 20)
+    draw(mut n, 300, 120, 130, 3, 230, 25)
+    assert read(n.view_of(), 300, 300) == ["Señal ñandú ✓"]
+}
+
+test "the largest check: every version's tables add up" {
+    for v in 1..41u64 {
+        for l in 0..4u64 {
+            let total = raw_bits(v) / 8
+            let (nb, ec) = (BLOCKS[l][v - 1].to_u64(), PER_BLOCK[l][v - 1].to_u64())
+            assert nb * ec < total && total / nb + 1 <= 255
+        }
+        let a = alignments(v)
+        assert v == 1 || a[a.len() - 1] == 4 * v + 10
+    }
+}
+
+test "noise, stripes and odd sizes are not codes and do no harm" {
+    let x: u64 = 12345
+    let g: Vec<u8> = []
+    for _ in 0..200 * 150u64 {
+        x = x * 1103515245 % 2147483648 + 12345
+        g.push((x >> 12 & 255).to_u8())
+    }
+    assert read(g.view_of(), 200, 150).is_empty()
+    let s: Vec<u8> = []
+    for i in 0..200 * 150u64 { s.push(if i % 200 / 4 % 2 == 0 { 0 } else { 255 }) }
+    assert read(s.view_of(), 200, 150).is_empty()
+    assert read(g.view_of(), 2000, 150).is_empty()
+    assert read([], 0, 0).is_empty()
+}

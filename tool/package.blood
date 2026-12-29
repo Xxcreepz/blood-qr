@@ -1,0 +1,2 @@
+/// Reads the QR codes of picture files, for trying the package by hand.
+Package { name: "qr.tool", entry: "qr.tool.main", deps: [Dep { name: "qr" }, Dep { name: "image", source: .Blood }] }

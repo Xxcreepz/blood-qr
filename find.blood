@@ -1,0 +1,368 @@
+namespace qr
+
+/// A picture reduced to dark and light.
+struct Ink { w: i64, h: i64, d: Vec<bool> }
+priv fn Ink.at(p: Ink, x: i64, y: i64) -> bool { x >= 0 && y >= 0 && x < p.w && y < p.h && p.d[(y * p.w + x).to_u64()] }
+
+/// Centre of a possible corner mark: where, how wide a module is, and how many rows agreed.
+struct Mark { x: f64, y: f64, m: f64, n: u64 }
+
+const MAX_MARKS: u64 = 60
+
+/// The texts of the QR codes in a picture of `w` × `h` gray bytes, without repeats.
+pub fn read(gray: [u8], w: u64, h: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if w < 21 || h < 21 || gray.len() < w * h || w > 20_000 || h > 20_000 { return out }
+    // first a plain threshold, which is right for a screen; then one that follows the light of a photo
+    for local in [false, true] {
+        let d = if local { by_area(gray, w, h) } else { by_middle(gray, w, h) }
+        for dark in [true, false] {
+            let p = Ink { w: w.to_i64(), h: h.to_i64(), d: [] }
+            p.d = std.mem.take(mut d)
+            if !dark { for x in mut p.d { x = !x } }
+            for s in all_in(p) { if !out.contains(s) { out.push(s.clone()) } }
+            d = std.mem.take(mut p.d)
+        }
+        if !out.is_empty() { break }
+    }
+    out
+}
+
+/// Otsu: the level that best splits the picture in two.
+priv fn by_middle(g: [u8], w: u64, h: u64) -> Vec<bool> {
+    let hist: Vec<u64> = Vec.filled<u64>(256, 0)
+    for i in 0..w * h { hist[g[i].to_u64()] += 1 }
+    let total = (w * h).to_f64()
+    let sum: f64 = 0.0
+    for i in 0..256u64 { sum += i.to_f64() * hist[i].to_f64() }
+    let (nb, sb, best, cut) = (0.0f64, 0.0f64, 0.0f64 - 1.0, 127u64)
+    for i in 0..256u64 {
+        nb += hist[i].to_f64()
+        sb += i.to_f64() * hist[i].to_f64()
+        if nb == 0.0 || nb == total { continue }
+        let k = sb / nb - (sum - sb) / (total - nb)
+        let q = nb * (total - nb) * k * k
+        if q > best {
+            best = q
+            cut = i
+        }
+    }
+    let out: Vec<bool> = Vec.with_capacity(w * h)
+    for i in 0..w * h { out.push(g[i].to_u64() <= cut) }
+    out
+}
+
+/// Darker than what surrounds it.
+priv fn by_area(g: [u8], w: u64, h: u64) -> Vec<bool> {
+    let r = std.num.max<u64>(std.num.max<u64>(w, h) / 16, 12)
+    // running sums of whole columns over the window's rows
+    let col: Vec<u64> = Vec.filled<u64>(w, 0)
+    for y in 0..std.num.min<u64>(r, h) { for x in 0..w { col[x] += g[y * w + x].to_u64() } }
+    let out: Vec<bool> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        if y + r < h { for x in 0..w { col[x] += g[(y + r) * w + x].to_u64() } }
+        if y > r { for x in 0..w { col[x] -= g[(y - r - 1) * w + x].to_u64() } }
+        let rows = std.num.min<u64>(y + r + 1, h) - (if y > r { y - r } else { 0 })
+        let sum: u64 = 0
+        for x in 0..std.num.min<u64>(r, w) { sum += col[x] }
+        for x in 0..w {
+            if x + r < w { sum += col[x + r] }
+            if x > r { sum -= col[x - r - 1] }
+            let n = rows * (std.num.min<u64>(x + r + 1, w) - (if x > r { x - r } else { 0 }))
+            out.push(g[y * w + x].to_u64() * n * 100 < sum * 93)
+        }
+    }
+    out
+}
+
+/// Do five runs look like 1:1:3:1:1? The module, if so.
+priv fn ratio(r: [f64; 5]) -> Option<f64> {
+    let m = (r[0] + r[1] + r[2] + r[3] + r[4]) / 7.0
+    if m < 1.0 { return .None }
+    let e = m * 0.5 + 0.4
+    for i in 0..5u64 {
+        let k = if i == 2 { 3.0f64 } else { 1.0 }
+        if std.f64.abs(r[i] - k * m) > e * k { return .None }
+    }
+    .Some(m)
+}
+
+/// Runs through (x, y) along one axis: the exact middle on that axis and the module.
+priv fn cross(p: Ink, x: i64, y: i64, dx: i64, dy: i64, limit: f64) -> Option<(f64, f64)> {
+    if !p.at(x, y) { return .None }
+    let r: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let ends: [i64; 2] = [0, 0]
+    let top = (limit * 9.0).to_i64() + 4
+    for s in 0..2u64 {
+        let k = if s == 0 { 0 - 1i64 } else { 1i64 }
+        let i: i64 = 1
+        let run: u64 = 0
+        while i < top {
+            let (qx, qy) = (x + dx * k * i, y + dy * k * i)
+            let inside = qx >= 0 && qy >= 0 && qx < p.w && qy < p.h
+            let c = p.at(qx, qy)
+            if !inside || c != (run != 1) {
+                if run == 0 { ends[s] = i }
+                run += 1
+                if run == 3 || !inside { break }
+            }
+            let j = if s == 0 { 2 - run } else { 2 + run }
+            r[j] = r[j] + 1.0
+            i += 1
+        }
+        if run < 2 { return .None }
+    }
+    r[2] = r[2] + 1.0
+    let .Some(m) = ratio(r) else { return .None }
+    let mid = (if dx != 0 { x } else { y }).to_f64() + 0.5 + (ends[1] - ends[0]).to_f64() * 0.5
+    .Some((mid, m))
+}
+
+priv fn marks(p: Ink) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for y in 0..p.h {
+        // the last five runs of the row, ending in a dark one
+        let r: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        let n: u64 = 0
+        let start: i64 = 0
+        let was = p.at(0, y)
+        for x in 1..p.w + 1 {
+            let c = if x < p.w { p.at(x, y) } else { !was }
+            if c == was { continue }
+            for i in 0..4u64 { r[i] = r[i + 1] }
+            r[4] = (x - start).to_f64()
+            start = x
+            n += 1
+            let ended = was
+            was = c
+            if !ended || n < 5 { continue }
+            let .Some(m) = ratio(r) else { continue }
+            let cx = x.to_f64() - r[4] - r[3] - r[2] * 0.5
+            let .Some(v) = cross(p, cx.to_i64(), y, 0, 1, m) else { continue }
+            if v.1 > m * 1.6 || m > v.1 * 1.6 { continue }
+            let .Some(u) = cross(p, cx.to_i64(), v.0.to_i64(), 1, 0, m) else { continue }
+            let k = (u.1 + v.1) * 0.5
+            let seen = false
+            for q in mut out {
+                if std.f64.abs(q.x - u.0) < k * 1.5 && std.f64.abs(q.y - v.0) < k * 1.5 && q.m < k * 1.5 && k < q.m * 1.5 {
+                    let f = q.n.to_f64()
+                    q.x = (q.x * f + u.0) / (f + 1.0)
+                    q.y = (q.y * f + v.0) / (f + 1.0)
+                    q.m = (q.m * f + k) / (f + 1.0)
+                    q.n += 1
+                    seen = true
+                    break
+                }
+            }
+            if !seen && out.len() < 4000 { out.push(Mark { x: u.0, y: v.0, m: k, n: 1 }) }
+        }
+    }
+    // what only one row saw is noise, unless it is tiny
+    out.retain { q => q.n >= 2 || q.m < 2.0 }
+    if out.len() > MAX_MARKS {
+        out.sort_by { a, b => if a.n.to_f64() / a.m > b.n.to_f64() / b.m { .Less } else if a.n.to_f64() / a.m < b.n.to_f64() / b.m { .Greater } else { .Equal } }
+        out.truncate(MAX_MARKS)
+    }
+    out
+}
+
+priv fn far(a: Mark, b: Mark) -> f64 { std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)) }
+
+priv fn all_in(p: Ink) -> Vec<str> {
+    let ms = marks(p)
+    let out: Vec<str> = []
+    // every three that make a square corner, best first
+    let sets: Vec<(f64, u64, u64, u64)> = []
+    for i in 0..ms.len() {
+        for j in i + 1..ms.len() {
+            if ms[i].m > ms[j].m * 1.6 || ms[j].m > ms[i].m * 1.6 { continue }
+            for k in j + 1..ms.len() {
+                if ms[i].m > ms[k].m * 1.6 || ms[k].m > ms[i].m * 1.6 { continue }
+                let (ij, jk, ik) = (far(ms[i], ms[j]), far(ms[j], ms[k]), far(ms[i], ms[k]))
+                // the corner faces the longest side
+                let (c, a, b, long, s, t) = if ij >= jk && ij >= ik { (k, i, j, ij, ik, jk) } else if ik >= ij && ik >= jk { (j, i, k, ik, ij, jk) } else { (i, j, k, jk, ij, ik) }
+                let m = (ms[i].m + ms[j].m + ms[k].m) / 3.0
+                if s < m * 11.0 || t < m * 11.0 || s > m * 190.0 || t > m * 190.0 { continue }
+                let e = std.f64.abs(s - t) / (s + t) + std.f64.abs(long * long - s * s - t * t) / (long * long)
+                if e > 0.45 { continue }
+                // clockwise: corner, right, bottom
+                let z = (ms[a].x - ms[c].x) * (ms[b].y - ms[c].y) - (ms[a].y - ms[c].y) * (ms[b].x - ms[c].x)
+                sets.push(if z > 0.0 { (e, c, a, b) } else { (e, c, b, a) })
+            }
+        }
+    }
+    sets.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let used: Vec<u64> = []
+    let tries: u64 = 0
+    for s in sets {
+        if used.contains(s.1) || used.contains(s.2) || used.contains(s.3) { continue }
+        tries += 1
+        if tries > 400 { break }
+        if one(p, ms[s.1], ms[s.2], ms[s.3]) is .Some(t) {
+            used.push(s.1)
+            used.push(s.2)
+            used.push(s.3)
+            if !t.is_empty() && !out.contains(t) { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+/// Size of a module going from one mark to another: its outer ring is seven wide.
+priv fn along(p: Ink, a: Mark, b: Mark) -> f64 {
+    let d = far(a, b)
+    let (ux, uy) = ((b.x - a.x) / d, (b.y - a.y) / d)
+    let sum: f64 = 0.0
+    for s in [1.0f64, 0.0 - 1.0] {
+        let run: u64 = 0
+        let i: f64 = 0.0
+        while i < a.m * 8.0 {
+            let c = p.at((a.x + ux * i * s).to_i64(), (a.y + uy * i * s).to_i64())
+            if c != (run != 1) {
+                run += 1
+                if run == 3 { break }
+            }
+            i += 0.25
+        }
+        if run < 3 { return 0.0 }
+        sum += i
+    }
+    sum / 7.0
+}
+
+/// Reads the code whose marks are the corner `c`, `r` to its right and `b` below.
+priv fn one(p: Ink, c: Mark, r: Mark, b: Mark) -> Option<str> {
+    let m1 = along(p, c, r)
+    let m2 = along(p, c, b)
+    let m3 = along(p, r, c)
+    let m4 = along(p, b, c)
+    let across = if m1 > 0.0 && m3 > 0.0 { far(c, r) * 2.0 / (m1 + m3) } else { far(c, r) / c.m }
+    let down = if m2 > 0.0 && m4 > 0.0 { far(c, b) * 2.0 / (m2 + m4) } else { far(c, b) / c.m }
+    let guess = (across + down) * 0.5 + 7.0
+    let v0 = ((guess - 17.0) / 4.0 + 0.5).to_i64()
+    // seen at an angle, the far marks look smaller: how much tells where the fourth corner is
+    let wr = if m1 > 0.0 && m3 > 0.0 { std.f64.sqrt(m1 / m3) } else { 1.0 }
+    let wb = if m2 > 0.0 && m4 > 0.0 { std.f64.sqrt(m2 / m4) } else { 1.0 }
+    let wz = wr + wb - 1.0
+    for tilted in [false, true] {
+        let (px, py) = if !tilted { (r.x + b.x - c.x, r.y + b.y - c.y) } else {
+            if wz < 0.3 || (std.f64.abs(wr - 1.0) < 0.01 && std.f64.abs(wb - 1.0) < 0.01) { break }
+            ((r.x * wr + b.x * wb - c.x) / wz, (r.y * wr + b.y * wb - c.y) / wz)
+        }
+        for k in [0i64, 1, 0 - 1, 2, 0 - 2, 3, 0 - 3] {
+            let v = v0 + k
+            if v < 1 || v > 40 || ((k > 1 || k < 0 - 1) && v0 < 10) { continue }
+            let size = (17 + 4 * v).to_u64()
+            let n = size.to_f64() - 7.0
+            let .Some(t) = plane([c.x, c.y, r.x, r.y, b.x, b.y, px, py], n, n) else { continue }
+            // the dotted line between marks tells whether the size is right
+            let good: u64 = 0
+            let all: u64 = 0
+            for i in 8..size - 8 {
+                let f = i.to_f64() - 3.0
+                for q in [t.put(f, 3.0), t.put(3.0, f)] {
+                    if p.at(q.0.to_i64(), q.1.to_i64()) == (i % 2 == 0) { good += 1 }
+                    all += 1
+                }
+            }
+            if good * 100 < all * 78 { continue }
+            if v >= 2 {
+                let o = t.put(n - 3.0, n - 3.0)
+                let g = t.put(n - 2.0, n - 3.0)
+                let h = t.put(n - 3.0, n - 2.0)
+                if settle(p, o.0, o.1, g.0 - o.0, g.1 - o.1, h.0 - o.0, h.1 - o.1, 3.0 + v.to_f64() * 0.25) is .Some(q) {
+                    if plane([c.x, c.y, r.x, r.y, b.x, b.y, q.0, q.1], n, n - 3.0) is .Some(e) { if grid(p, size, e) is .Some(s) { return .Some(s) } }
+                }
+            }
+            if grid(p, size, t) is .Some(s) { return .Some(s) }
+        }
+    }
+    .None
+}
+
+/// Finds the small alignment mark near where it should be.
+priv fn settle(p: Ink, x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64, reach: f64) -> Option<(f64, f64)> {
+    let m = std.f64.sqrt(ax * ax + ay * ay)
+    let step = std.num.max<f64>(1.0 / m, 0.2)
+    let best: i64 = 0
+    let sum: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let k = (reach / step).to_i64()
+    for j in 0 - k..k + 1 {
+        for i in 0 - k..k + 1 {
+            let (u, v) = (i.to_f64() * step, j.to_f64() * step)
+            let (cx, cy) = (x + ax * u + bx * v, y + ay * u + by * v)
+            if !p.at(cx.to_i64(), cy.to_i64()) { continue }
+            let hit: i64 = 0
+            for t in 0..25i64 {
+                let (gx, gy) = (t % 5 - 2, t / 5 - 2)
+                let ring = gx == 2 || gx == 0 - 2 || gy == 2 || gy == 0 - 2 || (gx == 0 && gy == 0)
+                let (fx, fy) = (gx.to_f64(), gy.to_f64())
+                if p.at((cx + ax * fx + bx * fy).to_i64(), (cy + ay * fx + by * fy).to_i64()) == ring { hit += 1 }
+            }
+            if hit < 22 || hit < best { continue }
+            if hit > best {
+                best = hit
+                sum = (0.0, 0.0, 0.0)
+            }
+            // of equal ones, the middle; far ones count less
+            let w = 1.0 / (1.0 + (u * u + v * v) * 0.2)
+            sum = (sum.0 + cx * w, sum.1 + cy * w, sum.2 + w)
+        }
+    }
+    if best == 0 { .None } else { .Some((sum.0 / sum.2, sum.1 / sum.2)) }
+}
+
+/// Where each module of the code falls in the picture; the origin is the middle of the corner mark.
+struct Plane { t: Vec<f64> }
+
+priv fn Plane.put(p: Plane, u: f64, v: f64) -> (f64, f64) {
+    let w = p.t[6] * u + p.t[7] * v + 1.0
+    ((p.t[0] * u + p.t[1] * v + p.t[2]) / w, (p.t[3] * u + p.t[4] * v + p.t[5]) / w)
+}
+
+/// The view set by the three marks, `n` modules apart, and a fourth point `last` modules away from the corner on both axes.
+priv fn plane(q: [f64; 8], n: f64, last: f64) -> Option<Plane> {
+    let from: [f64; 8] = [0.0, 0.0, n, 0.0, 0.0, n, last, last]
+    // eight equations for the eight numbers of a projective map
+    let a: Vec<f64> = Vec.filled<f64>(72, 0.0)
+    for i in 0..4u64 {
+        let (u, v, x, y) = (from[2 * i], from[2 * i + 1], q[2 * i], q[2 * i + 1])
+        let e = i * 2 * 9
+        for z in [(0u64, u), (1u64, v), (2u64, 1.0f64), (6u64, 0.0 - u * x), (7u64, 0.0 - v * x), (8u64, x)] { a[e + z.0] = z.1 }
+        for z in [(3u64, u), (4u64, v), (5u64, 1.0f64), (6u64, 0.0 - u * y), (7u64, 0.0 - v * y), (8u64, y)] { a[e + 9 + z.0] = z.1 }
+    }
+    for i in 0..8u64 {
+        let top = i
+        for j in i + 1..8 { if std.f64.abs(a[j * 9 + i]) > std.f64.abs(a[top * 9 + i]) { top = j } }
+        if std.f64.abs(a[top * 9 + i]) < 1.0e-9 { return .None }
+        for k in 0..9u64 {
+            let z = a[i * 9 + k]
+            a[i * 9 + k] = a[top * 9 + k]
+            a[top * 9 + k] = z
+        }
+        for j in 0..8u64 {
+            if j == i { continue }
+            let f = a[j * 9 + i] / a[i * 9 + i]
+            for k in i..9 { a[j * 9 + k] = a[j * 9 + k] - f * a[i * 9 + k] }
+        }
+    }
+    let t: Vec<f64> = []
+    for i in 0..8u64 { t.push(a[i * 9 + 8] / a[i * 9 + i]) }
+    .Some(Plane { t })
+}
+
+priv fn grid(p: Ink, size: u64, t: Plane) -> Option<str> {
+    let out: Vec<bool> = Vec.with_capacity(size * size)
+    for y in 0..size {
+        for x in 0..size {
+            let dark: u64 = 0
+            // five looks inside each module
+            for z in [(0.0f64, 0.0f64), (0.2, 0.0), (0.0 - 0.2, 0.0), (0.0, 0.2), (0.0, 0.0 - 0.2)] {
+                let q = t.put(x.to_f64() - 3.0 + z.0, y.to_f64() - 3.0 + z.1)
+                if p.at(q.0.to_i64(), q.1.to_i64()) { dark += 1 }
+            }
+            out.push(dark >= 3)
+        }
+    }
+    decode(out, size)
+}

@@ -1,0 +1,2 @@
+/// Reads QR codes from a grayscale picture: several per picture, any rotation, light or dark theme. Pure Blood, no I/O.
+Package { name: "qr", version: "0.1.0" }
